@@ -7,13 +7,20 @@ served with **vLLM + FastAPI + Docker** on a single GPU.
 OCR text ──► FastAPI /extract ──► vLLM (fine-tuned Qwen2.5-7B, continuous batching) ──► JSON
 ```
 
-| Resume claim | Where it's produced |
+## Status
+
+- Benchmark results (extraction F1, throughput, latency) are not published in this repo yet.
+  The scripts below produce them.
+- The source files are currently all in the repo root, but the code imports them from `ie/`,
+  `scripts/`, `serve/` and `tests/`. Run the layout step under "Run it" first.
+
+| Part | Where |
 |---|---|
-| Fine-tuned Qwen2.5-7B with QLoRA | `scripts/train_qlora.py` (4-bit NF4 base + LoRA r=16 on all projections) |
-| ~3,000 financial documents | `scripts/prepare_data.py` (≈1.5k gold) + `scripts/pseudo_label.py` (≈1.5k teacher-labeled) |
-| Extraction F1 before → after | `scripts/evaluate.py` on the base vs fine-tuned model, then `scripts/compare.py` |
-| vLLM + Docker + FastAPI | `docker-compose.yml`, `serve/app.py`, `serve/Dockerfile` |
-| X req/s at p95 < Y ms | `scripts/load_test.py --rps 20` |
+| QLoRA fine-tuning of Qwen2.5-7B (4-bit NF4 base, LoRA r=16) | `train_qlora.py` |
+| Training data: gold labels, plus optional teacher-labeled invoices | `prepare_data.py`, `pseudo_label.py` |
+| Field-level F1, base vs fine-tuned | `evaluate.py`, `compare.py` |
+| API in front of vLLM | `app.py`, `Dockerfile` |
+| Throughput and tail latency | `load_test.py` |
 
 ## Dataset
 
@@ -34,40 +41,34 @@ Training, evaluation and serving all read it, so field names are never hard-code
 ## Run it
 
 ```bash
+# 0. Put the files in the folders the code expects (once, after cloning)
+mkdir -p ie scripts serve tests
+mv __init__.py data.py metrics.py parsing.py prompt.py schema.py ie/
+mv prepare_data.py pseudo_label.py train_qlora.py merge_lora.py evaluate.py compare.py load_test.py scripts/
+mv app.py Dockerfile serve/
+mv test_core.py tests/
+
 pip install vllm && pip install -r requirements-train.txt
-make test                      # unit tests for metrics/schema/parsing (CPU only)
+PYTHONPATH=. pytest -q tests   # metrics, schema and parsing (CPU only)
 
-# 1. Data
-make data                      # -> data/{train,val,test}.jsonl + artifacts/schema.json
-make pseudo TEACHER_URL=http://teacher:8000/v1   # optional: +~1.5k training docs
-#    spot-check ~50 rows of data/pseudo.jsonl by hand before training!
+# 1. Data -> data/{train,val,test}.jsonl + artifacts/schema.json
+python scripts/prepare_data.py
+# optional: more training docs from a teacher model; spot-check data/pseudo.jsonl by hand
+python scripts/pseudo_label.py --endpoint http://TEACHER:8000/v1 --model Qwen/Qwen2.5-72B-Instruct-AWQ
 
-# 2. Baseline
-make eval-base                 # base Qwen2.5-7B, same prompt -> results/base_metrics.json
+# 2. Baseline -> results/base_metrics.json
+python scripts/evaluate.py --model Qwen/Qwen2.5-7B-Instruct --label base
 
-# 3. Fine-tune + merge
-make train                     # -> outputs/qlora/adapter
-make merge                     # -> outputs/merged (bf16, ready for vLLM)
+# 3. Fine-tune and merge (add data/pseudo.jsonl to --train if you made it)
+python scripts/train_qlora.py --train data/train.jsonl
+python scripts/merge_lora.py   # -> outputs/merged
 
-# 4. Evaluate
-make eval-ft && make compare   # before/after F1 table, per-field breakdown
+# 4. Evaluate and compare
+python scripts/evaluate.py --model outputs/merged --label finetuned
+python scripts/compare.py results/base_metrics.json results/finetuned_metrics.json
 
-# 5. Serve + load test
-make serve                     # docker compose: vLLM :8000, API :8080
-curl -s localhost:8080/extract -H 'content-type: application/json' \
-     -d "{\"text\": $(head -1 data/test.jsonl | python -c 'import json,sys;print(json.dumps(json.loads(sys.stdin.read())["ocr_text"]))')}"
-make loadtest                  # open loop at 20 req/s, reports p50/p95/p99
-make loadtest-max              # closed loop, finds max throughput
-```
-
-
-
-## Layout
-
-```
-ie/            schema inference, prompt, JSON parsing, F1 metrics, dataset loader
-scripts/       prepare_data, pseudo_label, train_qlora, merge_lora, evaluate, compare, load_test
-serve/         FastAPI app + Dockerfile
-tests/         unit tests (CPU)
-docker-compose.yml, Makefile
+# 5. Serve (two terminals), then load test
+vllm serve outputs/merged --served-model-name invoice-extractor --max-model-len 4096
+PYTHONPATH=. uvicorn serve.app:app --port 8080
+python scripts/load_test.py --rps 20 --duration 60
 ```
